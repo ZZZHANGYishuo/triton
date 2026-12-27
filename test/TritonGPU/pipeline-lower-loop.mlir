@@ -1750,6 +1750,77 @@ tt.func @conditional_store_race_fix(%lb : index, %ub : index, %step : index,
 
 // -----
 
+#blocked = #ttg.blocked<{sizePerThread = [1, 128], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [1, 0]}>
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+// The same race for the operands of an MMA in an scf.if: the scf.if is in a
+// later cluster than the loads, so the copies for a later iteration start
+// before the MMA reads the buffers. The local_allocs are replaced by views of
+// the multi-buffered allocations; their earlier cluster must not hide the
+// scf.if, so each operand gets 3 buffers rather than 2.
+// CHECK-LABEL: @conditional_mma_operands_race_fix
+// CHECK-COUNT-2: ttg.local_alloc : () -> !ttg.memdesc<3x128x128xf16
+// CHECK: scf.for
+// CHECK: scf.if
+// CHECK: ttng.tc_gen5_mma
+tt.func @conditional_mma_operands_race_fix(%lb : index, %ub : index, %step : index,
+                 %A_ptr: tensor<128x128x!tt.ptr<f16>, #blocked> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[1, 16]> : tensor<2xi32>},
+                 %B_ptr: tensor<128x128x!tt.ptr<f16>, #blocked> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[1, 16]> : tensor<2xi32>},
+                 %acc_tm: !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>,
+                 %cnd : i1) -> () {
+  %true = arith.constant true
+  scf.for %iv = %lb to %ub step %step : index {
+    %A = tt.load %A_ptr {loop.cluster = 2 : i32, loop.stage = 0 : i32} : tensor<128x128x!tt.ptr<f16>, #blocked>
+    %B = tt.load %B_ptr {loop.cluster = 2 : i32, loop.stage = 0 : i32} : tensor<128x128x!tt.ptr<f16>, #blocked>
+    %A_sh = ttg.local_alloc %A {loop.cluster = 0 : i32, loop.stage = 2 : i32} : (tensor<128x128xf16, #blocked>) -> !ttg.memdesc<128x128xf16, #shared, #ttg.shared_memory>
+    %B_sh = ttg.local_alloc %B {loop.cluster = 0 : i32, loop.stage = 2 : i32} : (tensor<128x128xf16, #blocked>) -> !ttg.memdesc<128x128xf16, #shared, #ttg.shared_memory>
+    scf.if %cnd {
+      ttng.tc_gen5_mma %A_sh, %B_sh, %acc_tm, %true, %true : !ttg.memdesc<128x128xf16, #shared, #ttg.shared_memory>, !ttg.memdesc<128x128xf16, #shared, #ttg.shared_memory>, !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+    } {loop.cluster = 3 : i32, loop.stage = 2 : i32}
+  } {tt.scheduled_max_stage = 2 : i32}
+  tt.return
+}
+}
+
+// -----
+
+#mma = #ttg.nvidia_mma<{versionMajor = 3, versionMinor = 0, warpsPerCTA = [4, 1], instrShape = [16, 128, 16]}>
+#blocked = #ttg.blocked<{sizePerThread = [1, 128], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [1, 0]}>
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+// The same schedule with a wgmma: its operands already get one more buffer for
+// the wgmma, which is enough because a wgmma in an scf.if stays synchronous.
+// They keep 3 buffers rather than 4.
+// CHECK-LABEL: @conditional_wgmma_operands
+// CHECK-COUNT-2: ttg.local_alloc : () -> !ttg.memdesc<3x128x128xf16
+// CHECK: scf.for
+// CHECK: scf.if
+// CHECK: ttng.warp_group_dot
+tt.func @conditional_wgmma_operands(%lb : index, %ub : index, %step : index,
+                 %A_ptr: tensor<128x128x!tt.ptr<f16>, #blocked> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[1, 16]> : tensor<2xi32>},
+                 %B_ptr: tensor<128x128x!tt.ptr<f16>, #blocked> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[1, 16]> : tensor<2xi32>},
+                 %cnd : i1) -> tensor<128x128xf32, #mma> {
+  %cst = arith.constant dense<0.000000e+00> : tensor<128x128xf32, #mma>
+  %res = scf.for %iv = %lb to %ub step %step iter_args(%acc = %cst) -> (tensor<128x128xf32, #mma>) : index {
+    %A = tt.load %A_ptr {loop.cluster = 2 : i32, loop.stage = 0 : i32} : tensor<128x128x!tt.ptr<f16>, #blocked>
+    %B = tt.load %B_ptr {loop.cluster = 2 : i32, loop.stage = 0 : i32} : tensor<128x128x!tt.ptr<f16>, #blocked>
+    %A_sh = ttg.local_alloc %A {loop.cluster = 0 : i32, loop.stage = 2 : i32} : (tensor<128x128xf16, #blocked>) -> !ttg.memdesc<128x128xf16, #shared, #ttg.shared_memory>
+    %B_sh = ttg.local_alloc %B {loop.cluster = 0 : i32, loop.stage = 2 : i32} : (tensor<128x128xf16, #blocked>) -> !ttg.memdesc<128x128xf16, #shared, #ttg.shared_memory>
+    %acc_next = scf.if %cnd -> (tensor<128x128xf32, #mma>) {
+      %d = ttng.warp_group_dot %A_sh, %B_sh, %acc : !ttg.memdesc<128x128xf16, #shared, #ttg.shared_memory> * !ttg.memdesc<128x128xf16, #shared, #ttg.shared_memory> -> tensor<128x128xf32, #mma>
+      scf.yield %d : tensor<128x128xf32, #mma>
+    } else {
+      scf.yield %acc : tensor<128x128xf32, #mma>
+    } {loop.cluster = 3 : i32, loop.stage = 2 : i32}
+    scf.yield %acc_next : tensor<128x128xf32, #mma>
+  } {tt.scheduled_max_stage = 2 : i32}
+  tt.return %res : tensor<128x128xf32, #mma>
+}
+}
+
+// -----
+
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [2, 2], order = [1, 0]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 32], threadsPerWarp = [16, 2], warpsPerCTA = [4, 1], order = [0, 1]}>
 #shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>

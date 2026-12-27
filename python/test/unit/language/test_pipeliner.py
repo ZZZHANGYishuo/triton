@@ -729,3 +729,42 @@ def test_conditional_store_pipeline(num_stages, device):
     # Expected output: [1, 2, 3, 4, ..., N]
     expected = torch.arange(1, N + 1, dtype=torch.int32, device=device)
     assert torch.equal(output, expected)
+
+
+@pytest.mark.parametrize("num_stages", [2, 3, 4])
+def test_conditional_dot_pipeline(num_stages, device):
+    """
+    The operands of a dot in an `if` must not be overwritten by the copies for
+    later iterations before the dot reads them. The `if` is scheduled in a
+    later cluster than the loads, and on Blackwell the MMA reads its operands
+    from the pipelined shared memory buffers (triton-lang/triton#13317).
+    """
+    if not is_cuda():
+        pytest.skip("tests the NVIDIA loop lowering")
+    check_capabilities()
+
+    @triton.jit
+    def conditional_dot_kernel(a_ptr, b_ptr, c_ptr, K, BLOCK: tl.constexpr, NUM_STAGES: tl.constexpr):
+        offs = tl.arange(0, BLOCK)
+        a_ptrs = a_ptr + offs[:, None] * K + offs[None, :]
+        b_ptrs = b_ptr + offs[:, None] * BLOCK + offs[None, :]
+        acc = tl.zeros((BLOCK, BLOCK), dtype=tl.float32)
+        num_k = tl.cdiv(K, BLOCK)
+        for k in tl.range(0, num_k, num_stages=NUM_STAGES):
+            a = tl.load(a_ptrs)
+            b = tl.load(b_ptrs)
+            # Always true, but not known at compile time.
+            if k < num_k:
+                acc = tl.dot(a, b, acc)
+            a_ptrs += BLOCK
+            b_ptrs += BLOCK * BLOCK
+        tl.store(c_ptr + offs[:, None] * BLOCK + offs[None, :], acc)
+
+    BLOCK, K = 64, 512
+    torch.manual_seed(0)
+    # Small integers: the products and their float32 sums are exact.
+    a = torch.randint(-2, 3, (BLOCK, K), device=device).to(torch.float16)
+    b = torch.randint(-2, 3, (K, BLOCK), device=device).to(torch.float16)
+    c = torch.empty((BLOCK, BLOCK), device=device, dtype=torch.float32)
+    conditional_dot_kernel[(1, )](a, b, c, K, BLOCK, num_stages, num_stages=num_stages)
+    torch.testing.assert_close(c, a.float() @ b.float(), rtol=0, atol=0)

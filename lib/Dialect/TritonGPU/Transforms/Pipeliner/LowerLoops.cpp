@@ -73,6 +73,8 @@ bool mustLoadToRegisters(Operation *op) {
   return loadEncoding && (loadEncoding != alloc.getType().getEncoding());
 }
 
+bool loadRequiresAdditionalBuffer(Operation *loadOp);
+
 int getDefUseStageDiff(Operation *op, scf::ForOp forOp,
                        CoarseSchedule &schedule) {
   assert(schedule.contains(op) && "Op not found in the schedule");
@@ -87,14 +89,33 @@ int getDefUseStageDiff(Operation *op, scf::ForOp forOp,
   // TODO: This is overly conservative, we may need to restrict to cases where
   // local_alloc is used by a dot product and has correct encoding.
   if (isa<tt::LoadOp, tt::DescriptorLoadLikeOpInterface>(op)) {
+    // If the load can be pipelined in shared memory, its local_alloc is
+    // usually replaced by a view of the multi-buffered allocation, and the
+    // buffer is then read by the users of the local_alloc, not by the
+    // local_alloc itself. Leave the local_alloc out in that case, so that its
+    // stage and cluster do not hide a user that reads the buffer after the
+    // copy for a later iteration into the same buffer has started, e.g. an MMA
+    // in an scf.if moved to a later cluster. This can only add buffers, and
+    // only for loads that are already pipelined up to the local_alloc. Loads
+    // read by a wgmma keep the local_alloc: loadRequiresAdditionalBuffer
+    // already gives them one more buffer, which covers a wgmma in an scf.if,
+    // as asyncLaunchDots leaves such a wgmma synchronous.
+    bool mayReplaceAllocs =
+        !mustLoadToRegisters(op) && !loadRequiresAdditionalBuffer(op);
     DenseSet<Operation *> allocUsers;
+    SmallVector<Operation *> skippedAllocs;
     for (Operation *topLevelUser : topLevelUsers) {
       if (auto localAlloc = dyn_cast<ttg::LocalAllocOp>(topLevelUser)) {
         DenseSet<Operation *> users =
             triton::getTopLevelUsersInLoop(localAlloc, forOp);
         allocUsers.insert(users.begin(), users.end());
+        if (mayReplaceAllocs && !users.empty() &&
+            schedule[localAlloc].first > defStage)
+          skippedAllocs.push_back(localAlloc);
       }
     }
+    for (Operation *alloc : skippedAllocs)
+      topLevelUsers.erase(alloc);
     topLevelUsers.insert(allocUsers.begin(), allocUsers.end());
   }
   DenseSet<Operation *> topLevelWaitUsers;
